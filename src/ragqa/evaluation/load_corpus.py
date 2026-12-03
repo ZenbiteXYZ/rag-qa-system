@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from ragqa.evaluation.manifest import IngestManifest, ManifestVersion
 from ragqa.ingestion.parsers import default_registry
@@ -101,15 +102,16 @@ class Loader:
 
     async def _wait(self, jobs: dict[uuid.UUID, str]) -> None:
         pending = dict(jobs)
-        while pending:
-            await asyncio.sleep(self._poll_s)
-            for job_id in list(pending):
-                body = (await self._http.get(f"/jobs/{job_id}")).json()
-                if body["status"] == "ready":
-                    del pending[job_id]
-                elif body["status"] in ("failed", "dead"):
-                    raise RuntimeError(f"{pending[job_id]}: job {body['status']}: {body['error']}")
-            print(f"  {len(jobs) - len(pending)}/{len(jobs)} jobs ready", file=sys.stderr)
+        with tqdm(total=len(jobs), unit="job", desc="jobs ready", disable=None) as bar:
+            while pending:
+                await asyncio.sleep(self._poll_s)
+                for job_id, page in list(pending.items()):
+                    body = (await self._http.get(f"/jobs/{job_id}")).json()
+                    if body["status"] == "ready":
+                        del pending[job_id]
+                        bar.update()
+                    elif body["status"] in ("failed", "dead"):
+                        raise RuntimeError(f"{page}: job {body['status']}: {body['error']}")
 
     def manifest(self, releases: Sequence[str]) -> IngestManifest:
         return IngestManifest(
