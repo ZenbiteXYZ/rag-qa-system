@@ -2,8 +2,9 @@
 
 With `MLFLOW_USE_DEFAULT_TRACER_PROVIDER=false`, MLflow adds its span processors to the
 global provider (`mlflow.tracing.set_destination`), so FastAPI and httpx spans and our
-MLflow spans (`traced_stage`, `llm_call`) end up in one MLflow trace. The MLflow trace id
-is `tr-` plus the OTel trace id that the logs carry as `trace_id`.
+MLflow spans (`traced_stage`, `llm_call`) end up in one MLflow trace. Server spans exist
+only for the query pipeline (`/query`, `/query/stream`); UNTRACED_URLS excludes the rest.
+The MLflow trace id is `tr-` plus the OTel trace id that the logs carry as `trace_id`.
 
 Hooks for pipeline code:
 
@@ -49,8 +50,8 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
-# Probe and scrape endpoints are not traced, otherwise every healthcheck becomes a trace.
-UNTRACED_URLS = "health,ready,metrics"
+# Only the pipelines produce traces
+UNTRACED_URLS = "health,ready,metrics,docs,openapi,documents,indexes,jobs,conversations,models"
 
 _provider: TracerProvider | None = None
 
@@ -101,7 +102,10 @@ def _get_experiment_id(name: str, attempts: int, delay_s: float) -> str | None:
 
 
 def instrument_fastapi(app: "FastAPI") -> None:
-    """Server spans for every request except probes. Spans are no-ops until a provider is set."""
+    """Server spans for the query pipeline only; UNTRACED_URLS holds everything else.
+
+    Spans are no-ops until a provider is set.
+    """
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
     FastAPIInstrumentor.instrument_app(

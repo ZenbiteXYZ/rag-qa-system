@@ -2,13 +2,31 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from prometheus_client import REGISTRY
 
+from ragqa.api import conversations, documents, health, indexes, jobs, query
 from ragqa.observability.tracing import (
+    UNTRACED_URLS,
     inject_trace_headers,
     link_from_headers,
     llm_call,
     traced_stage,
 )
 from tests.conftest import LogLines
+
+
+def api_paths() -> list[str]:
+    paths: list[str] = []
+    for module in (conversations, documents, health, indexes, jobs, query):
+        paths.extend(route.path for route in module.router.routes)
+    return paths
+
+
+def test_only_the_pipelines_are_traced() -> None:
+    excluded = set(UNTRACED_URLS.split(","))
+    traced = [path for path in api_paths() if path.lstrip("/").split("/", 1)[0] not in excluded]
+    assert traced == ["/query", "/query/stream"]
+    # Entries are regexes searched in the whole request URL, so none may appear inside
+    # a pipeline path either.
+    assert not any(entry in path for entry in excluded for path in traced)
 
 
 def _stage_count(stage: str, outcome: str) -> float:
