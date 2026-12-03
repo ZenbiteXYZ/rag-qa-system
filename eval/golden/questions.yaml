@@ -1,6 +1,3 @@
-# DRAFT for the author to review (ADR-0005). 42 questions, 6 per category, 3 dev and 3 test per category.
-# Quotes were cut from the parser output of the corpus, split drawn with seed 20261014.
-# Authors in expected_filters are the synthetic ones of eval/corpus/authors.json (ADR-0007).
 - id: sec-01
   category: single_section
   split: test
