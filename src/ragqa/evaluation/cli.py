@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 
 from ragqa.evaluation.calibrate import calibrate, calibration_ok, load_items
 from ragqa.evaluation.golden import GoldenSnapshot, load_golden
@@ -26,6 +27,71 @@ from ragqa.llm.client import ProxyLLMClient
 
 DEFAULT_SEED = 7
 
+# Examples shown in `--help`. Raw text, so the indented command lines stay as written.
+OVERVIEW_EXAMPLES = """\
+Examples:
+  The protocol order (ADR-0019): validate the golden set, calibrate the judge once, then per
+  configuration run, judge, metrics, compare, and archive the run in MLflow.
+
+  python -m ragqa.evaluation validate-golden eval/golden --corpus ~/data/corpora/kubernetes/corpus
+  python -m ragqa.evaluation calibrate
+  python -m ragqa.evaluation run --config eval/configs/e0_baseline.yaml \\
+      --manifest eval/corpus/ingest-base.json
+  python -m ragqa.evaluation judge --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b
+  python -m ragqa.evaluation metrics --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b
+  python -m ragqa.evaluation compare \\
+      --base eval/reports/e0_baseline-20261127T193000-9f2c1a0b \\
+      --other eval/reports/e6_self_query-20261127T200000-3c1f9b2a --out compare-e0-e6.md
+  python -m ragqa.evaluation mlflow --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b
+"""
+
+VALIDATE_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation validate-golden eval/golden --corpus ~/data/corpora/kubernetes/corpus
+  python -m ragqa.evaluation validate-golden eval/golden/questions.yaml
+"""
+
+RUN_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation run --config eval/configs/e0_baseline.yaml \\
+      --manifest eval/corpus/ingest-base.json --corpus ~/data/corpora/kubernetes/corpus
+  python -m ragqa.evaluation run --config eval/configs/e6_self_query.yaml \\
+      --manifest eval/corpus/ingest-base.json --split all --repetitions 3
+"""
+
+JUDGE_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation judge --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b
+  python -m ragqa.evaluation judge --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b \\
+      --uncalibrated   # smoke test only, such scores are not usable (ADR-0019)
+"""
+
+METRICS_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation metrics --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b
+"""
+
+COMPARE_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation compare \\
+      --base eval/reports/e0_baseline-20261127T193000-9f2c1a0b \\
+      --other eval/reports/e6_self_query-20261127T200000-3c1f9b2a --out compare-e0-e6.md
+"""
+
+CALIBRATE_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation calibrate
+  python -m ragqa.evaluation calibrate --items eval/golden/calibration.yaml \\
+      --out eval/reports/calibration.json
+"""
+
+MLFLOW_EXAMPLES = """\
+Examples:
+  python -m ragqa.evaluation mlflow --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b
+  python -m ragqa.evaluation mlflow --run eval/reports/e0_baseline-20261127T193000-9f2c1a0b \\
+      --tracking-uri http://localhost:5000 --experiment ragqa-eval
+"""
+
 
 def llm_client(url: str) -> ProxyLLMClient:
     # The key is read from the environment and never printed.
@@ -38,7 +104,11 @@ def snapshot_of(path: Path, corpus: Path | None) -> tuple[Any, GoldenSnapshot]:
 
     golden = load_golden(path)
     if corpus is not None:
+        if not corpus.is_dir():
+            raise ValueError(f"--corpus is not a directory: {corpus}")
         os.environ["RAGQA_CORPUS_DIR"] = str(corpus)
+    if "RAGQA_CORPUS_DIR" not in os.environ:
+        raise ValueError("no corpus given: pass --corpus or set RAGQA_CORPUS_DIR")
     return golden, golden.snapshot(corpus_text)
 
 
@@ -55,6 +125,19 @@ def cmd_validate_golden(args: argparse.Namespace) -> int:
     return 1 if issues else 0
 
 
+def manifest_hint(manifest: Path, exc: ValidationError) -> str | None:
+    """A pointer to the right file when the manifest path holds some other JSON."""
+    if exc.title != "IngestManifest":
+        return None
+    return (
+        f"{manifest} is not an ingest manifest: no index, corpus_releases or versions. "
+        "It is probably a corpus preparation report (branch, counts, dropped_shortcodes).\n"
+        "Ingest manifests are written when the corpus is uploaded:\n"
+        "  python -m ragqa.evaluation.load_corpus --corpus <corpus-dir> --index <index> \\\n"
+        "      --releases <release ...> --out <manifest.json>"
+    )
+
+
 async def cmd_run(args: argparse.Namespace) -> int:
     golden, snapshot = snapshot_of(args.golden, args.corpus)
     done = 0
@@ -65,18 +148,25 @@ async def cmd_run(args: argparse.Namespace) -> int:
         status = "error" if record.error else "ok"
         print(f"  {done}: {record.question_id} rep {record.repetition} {status}", file=sys.stderr)
 
-    path = await create_run(
-        api_url=args.api,
-        golden=golden,
-        snapshot=snapshot,
-        config_path=args.config,
-        manifest_path=args.manifest,
-        out=args.out,
-        split=args.split,
-        repetitions=args.repetitions,
-        concurrency=args.concurrency,
-        progress=progress,
-    )
+    try:
+        path = await create_run(
+            api_url=args.api,
+            golden=golden,
+            snapshot=snapshot,
+            config_path=args.config,
+            manifest_path=args.manifest,
+            out=args.out,
+            split=args.split,
+            repetitions=args.repetitions,
+            concurrency=args.concurrency,
+            progress=progress,
+        )
+    except ValidationError as exc:
+        hint = manifest_hint(args.manifest, exc)
+        if hint is None:
+            raise
+        print(hint, file=sys.stderr)
+        return 1
     print(path)
     return 0
 
@@ -195,55 +285,313 @@ def cmd_mlflow(args: argparse.Namespace) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m ragqa.evaluation", description=__doc__)
+    p = argparse.ArgumentParser(
+        prog="python -m ragqa.evaluation",
+        description=__doc__,
+        epilog=OVERVIEW_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
-    def add(name: str, **kw: Any) -> argparse.ArgumentParser:
-        return sub.add_parser(name, **kw)
+    def add(name: str, summary: str, description: str, example: str) -> argparse.ArgumentParser:
+        return sub.add_parser(
+            name,
+            help=summary,
+            description=description,
+            epilog=example,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
 
-    v = add("validate-golden", help="check the golden set against ADR-0019 and the corpus")
-    v.add_argument("golden", type=Path)
-    v.add_argument("--corpus", type=Path)
+    v = add(
+        "validate-golden",
+        summary="check the golden set against ADR-0019 and the corpus",
+        description=(
+            "Check the golden set against the ADR-0019 composition rules and, with a corpus, "
+            "every evidence quote against the prepared document text."
+        ),
+        example=VALIDATE_EXAMPLES,
+    )
+    v.add_argument(
+        "golden",
+        type=Path,
+        help="golden set YAML file, or a directory of them, for example eval/golden",
+    )
+    v.add_argument(
+        "--corpus",
+        type=Path,
+        metavar="DIR",
+        help=(
+            "corpus root holding one folder per release, for example "
+            "~/data/corpora/kubernetes/corpus; sets RAGQA_CORPUS_DIR, which also works alone"
+        ),
+    )
 
-    r = add("run", help="send the questions to the API and store a run")
-    r.add_argument("--config", type=Path, required=True)
-    r.add_argument("--golden", type=Path, default=Path("eval/golden"))
-    r.add_argument("--manifest", type=Path, required=True)
-    r.add_argument("--corpus", type=Path)
-    r.add_argument("--api", default="http://localhost:8000")
-    r.add_argument("--split", choices=["dev", "test", "all"], default="dev")
-    r.add_argument("--repetitions", type=int, default=2)
-    r.add_argument("--concurrency", type=int, default=2)
-    r.add_argument("--out", type=Path, default=Path("eval/reports"))
+    r = add(
+        "run",
+        summary="send the questions to the API and store a run",
+        description=(
+            "Send the questions of the selected split to the API and write a new run directory "
+            "under --out. The API must run with RAGQA_ALLOW_QUERY_DEBUG so the pipeline state "
+            "of every request is recorded (ADR-0019)."
+        ),
+        example=RUN_EXAMPLES,
+    )
+    r.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE",
+        required=True,
+        help=(
+            "evaluation config YAML from eval/configs: run name, index, pipeline settings and "
+            "the pinned model revisions"
+        ),
+    )
+    r.add_argument(
+        "--golden",
+        type=Path,
+        metavar="FILE",
+        default=Path("eval/golden"),
+        help="golden set YAML file, or a directory of them (default: eval/golden)",
+    )
+    r.add_argument(
+        "--manifest",
+        type=Path,
+        metavar="FILE",
+        required=True,
+        help=(
+            "ingest manifest JSON written by load_corpus, mapping every (document, release) of "
+            "the questions to the registry version ids"
+        ),
+    )
+    r.add_argument(
+        "--corpus",
+        type=Path,
+        metavar="DIR",
+        help=(
+            "corpus root holding one folder per release, used for the evidence snapshot; "
+            "falls back to RAGQA_CORPUS_DIR"
+        ),
+    )
+    r.add_argument(
+        "--api",
+        metavar="URL",
+        default="http://localhost:8000",
+        help="base URL of the ragqa API (default: http://localhost:8000)",
+    )
+    r.add_argument(
+        "--split",
+        choices=["dev", "test", "all"],
+        default="dev",
+        help="which questions to send: dev, test, or all (default: dev)",
+    )
+    r.add_argument(
+        "--repetitions",
+        type=int,
+        metavar="N",
+        default=2,
+        help="times each question is sent (default: 2)",
+    )
+    r.add_argument(
+        "--concurrency",
+        type=int,
+        metavar="N",
+        default=2,
+        help="questions sent in parallel (default: 2)",
+    )
+    r.add_argument(
+        "--out",
+        type=Path,
+        metavar="DIR",
+        default=Path("eval/reports"),
+        help=(
+            "directory for the runs, one subdirectory per run named "
+            "<config>-<timestamp>-<hash> (default: eval/reports)"
+        ),
+    )
 
-    j = add("judge", help="grade the answers of a run with the LLM judge")
-    j.add_argument("--run", type=Path, required=True)
-    j.add_argument("--model", default="gpt-6-luna")
-    j.add_argument("--llm-url", default="http://localhost:4000")
-    j.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    j.add_argument("--concurrency", type=int, default=4)
-    j.add_argument("--calibration", type=Path, default=Path("eval/reports/calibration.json"))
-    j.add_argument("--uncalibrated", action="store_true")
+    j = add(
+        "judge",
+        summary="grade the answers of a run with the LLM judge",
+        description=(
+            "Grade the answers of a run with the LLM judge and append judge.jsonl plus "
+            "judge.meta.json to the run directory. Refuses to start when the calibration gate "
+            "failed, unless --uncalibrated is given (ADR-0019)."
+        ),
+        example=JUDGE_EXAMPLES,
+    )
+    j.add_argument(
+        "--run",
+        type=Path,
+        metavar="DIR",
+        required=True,
+        help=(
+            "run directory created by run, for example "
+            "eval/reports/e0_baseline-20261127T193000-9f2c1a0b"
+        ),
+    )
+    j.add_argument(
+        "--model",
+        default="gpt-6-luna",
+        help="judge model alias on the LiteLLM proxy (default: gpt-6-luna)",
+    )
+    j.add_argument(
+        "--llm-url",
+        metavar="URL",
+        default="http://localhost:4000",
+        help="OpenAI-compatible base URL of the LiteLLM proxy (default: http://localhost:4000)",
+    )
+    j.add_argument(
+        "--seed",
+        type=int,
+        metavar="N",
+        default=DEFAULT_SEED,
+        help="sampling seed of the judge calls (default: 7)",
+    )
+    j.add_argument(
+        "--concurrency",
+        type=int,
+        metavar="N",
+        default=4,
+        help="judgments in flight (default: 4)",
+    )
+    j.add_argument(
+        "--calibration",
+        type=Path,
+        metavar="FILE",
+        default=Path("eval/reports/calibration.json"),
+        help=(
+            "calibration record from calibrate; judging refuses to start when its gate failed "
+            "for this model (default: eval/reports/calibration.json)"
+        ),
+    )
+    j.add_argument(
+        "--uncalibrated",
+        action="store_true",
+        help=(
+            "judge although the calibration gate failed; the report then marks the judged "
+            "scores as unusable"
+        ),
+    )
 
-    m = add("metrics", help="compute metrics and the report of a run, offline")
-    m.add_argument("--run", type=Path, required=True)
+    m = add(
+        "metrics",
+        summary="compute metrics and the report of a run, offline",
+        description=(
+            "Compute the metrics of a run and write the metrics JSON and the Markdown report "
+            "into the run directory. Reads only the stored files, no API access."
+        ),
+        example=METRICS_EXAMPLES,
+    )
+    m.add_argument(
+        "--run",
+        type=Path,
+        metavar="DIR",
+        required=True,
+        help="run directory to evaluate; judged metrics need judge.jsonl from `judge`",
+    )
 
-    c = add("compare", help="paired comparison of two runs")
-    c.add_argument("--base", type=Path, required=True)
-    c.add_argument("--other", type=Path, required=True)
-    c.add_argument("--out", type=Path)
+    c = add(
+        "compare",
+        summary="paired comparison of two runs",
+        description=(
+            "Paired comparison of two runs of the same golden set, from their metrics files; "
+            "both runs must have run `metrics` first."
+        ),
+        example=COMPARE_EXAMPLES,
+    )
+    c.add_argument(
+        "--base",
+        type=Path,
+        metavar="DIR",
+        required=True,
+        help="baseline run directory",
+    )
+    c.add_argument(
+        "--other",
+        type=Path,
+        metavar="DIR",
+        required=True,
+        help="run directory compared against the baseline",
+    )
+    c.add_argument(
+        "--out",
+        type=Path,
+        metavar="FILE",
+        help="also write the comparison to this Markdown file",
+    )
 
-    k = add("calibrate", help="the judge calibration gate")
-    k.add_argument("--items", type=Path, default=Path("eval/golden/calibration.yaml"))
-    k.add_argument("--model", default="gpt-6-luna")
-    k.add_argument("--llm-url", default="http://localhost:4000")
-    k.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    k.add_argument("--out", type=Path, default=Path("eval/reports/calibration.json"))
+    k = add(
+        "calibrate",
+        summary="the judge calibration gate",
+        description=(
+            "Run the judge calibration gate over the hand-labeled items and write the "
+            "calibration record; the gate must pass before judged scores are usable (ADR-0019)."
+        ),
+        example=CALIBRATE_EXAMPLES,
+    )
+    k.add_argument(
+        "--items",
+        type=Path,
+        metavar="FILE",
+        default=Path("eval/golden/calibration.yaml"),
+        help="hand-labeled answers, 30 items (default: eval/golden/calibration.yaml)",
+    )
+    k.add_argument(
+        "--model",
+        default="gpt-6-luna",
+        help="judge model alias on the LiteLLM proxy (default: gpt-6-luna)",
+    )
+    k.add_argument(
+        "--llm-url",
+        metavar="URL",
+        default="http://localhost:4000",
+        help="OpenAI-compatible base URL of the LiteLLM proxy (default: http://localhost:4000)",
+    )
+    k.add_argument(
+        "--seed",
+        type=int,
+        metavar="N",
+        default=DEFAULT_SEED,
+        help="sampling seed (default: 7)",
+    )
+    k.add_argument(
+        "--out",
+        type=Path,
+        metavar="FILE",
+        default=Path("eval/reports/calibration.json"),
+        help=(
+            "calibration record to write; an existing file is never overwritten "
+            "(default: eval/reports/calibration.json)"
+        ),
+    )
 
-    f = add("mlflow", help="store a run directory in MLflow")
-    f.add_argument("--run", type=Path, required=True)
-    f.add_argument("--tracking-uri", default="http://localhost:5000")
-    f.add_argument("--experiment", default="ragqa-eval")
+    f = add(
+        "mlflow",
+        summary="store a run directory in MLflow",
+        description=(
+            "Store the metadata, the metric aggregates and the artifacts of a run in MLflow; "
+            "run `metrics` first."
+        ),
+        example=MLFLOW_EXAMPLES,
+    )
+    f.add_argument(
+        "--run",
+        type=Path,
+        metavar="DIR",
+        required=True,
+        help="run directory with computed metrics",
+    )
+    f.add_argument(
+        "--tracking-uri",
+        metavar="URL",
+        default="http://localhost:5000",
+        help="MLflow tracking server (default: http://localhost:5000)",
+    )
+    f.add_argument(
+        "--experiment",
+        default="ragqa-eval",
+        help="experiment to log the run into (default: ragqa-eval)",
+    )
     return p
 
 

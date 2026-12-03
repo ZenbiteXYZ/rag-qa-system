@@ -18,6 +18,8 @@ from ragqa.ingestion.parsers import default_registry
 def corpus_text(document: str, version: str) -> str:
     """Parser output for one corpus document, the text that quotes must match."""
     root = Path(os.environ["RAGQA_CORPUS_DIR"]).resolve()
+    if not root.is_dir():
+        raise ValueError(f"corpus root is not a directory: {root}")
     path = (root / version / document).resolve()
     if not path.is_relative_to(root):
         raise ValueError(f"{version}/{document} points outside the corpus directory")

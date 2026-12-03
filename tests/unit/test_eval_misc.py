@@ -277,6 +277,23 @@ def test_cli_parser_knows_every_command() -> None:
         p.parse_args(["run", "--config", "c.yaml"])  # the manifest is required
 
 
+def test_manifest_hint_names_the_corpus_report() -> None:
+    from pydantic import ValidationError
+
+    from ragqa.evaluation.cli import manifest_hint
+    from ragqa.evaluation.manifest import IngestManifest
+
+    report = {"branch": "release-1.36", "counts": {"written": 377}}
+    with pytest.raises(ValidationError) as exc_info:
+        IngestManifest.model_validate(report)
+    hint = manifest_hint(Path("eval/corpus/release-1.36.json"), exc_info.value)
+    assert hint is not None
+    assert "load_corpus" in hint
+    with pytest.raises(ValidationError) as other:
+        CalibrationItem.model_validate({})
+    assert manifest_hint(Path("m.json"), other.value) is None
+
+
 def test_every_committed_eval_config_is_valid() -> None:
     from ragqa.domain.pipeline import PipelineConfig
     from ragqa.evaluation.runner import load_eval_config
